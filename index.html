@@ -220,7 +220,7 @@ let customers=[], custNextId=1;
 let sbClient=null, sbConnected=false, sbSaving=false, sbPollTimer=null, _hbTimer=null;
 const SB_KEY="RIGOR_SB_CONFIG", SYNC_KEY="RIGOR_SYNC", TRASH_KEY="RIGOR_TRASH";
 const FMT_VER=3; // 本地/云端数据格式版本
-const APP_VER="2026-11-09 · v3 按记录同步"; // 程序版本（同步页显示，用于确认各电脑都已刷新到新版）
+const APP_VER="2026-11-30 · v3.1 手动出入库"; // 程序版本（同步页显示，用于确认各电脑都已刷新到新版）
 const TBL="rigor_inventory";
 
 function getSBConfig(){
@@ -406,14 +406,15 @@ function computePending(){
 
 // ── 本地持久化 ──
 function saveLocalOnly(){
-  try{localStorage.setItem("RIGOR_INV",JSON.stringify({v:FMT_VER,items,pipe,seriesSubs:getSeriesSubs(),lastSync,shipNotes,customers,savedAt:serverNow()}));}
+  // 同步哈希表和数据写在同一个键里（一次写入，永远配套）。分开存时，同一浏览器开两个标签页会让两者错位
+  try{localStorage.setItem("RIGOR_INV",JSON.stringify({v:FMT_VER,items,pipe,seriesSubs:getSeriesSubs(),lastSync,shipNotes,customers,savedAt:serverNow(),hashes:_hashes}));}
   catch(e){console.error("本地保存失败:",e);}
 }
 let _syncMetaTimer=null;
 function saveSyncMeta(){
   clearTimeout(_syncMetaTimer);
   _syncMetaTimer=setTimeout(()=>{
-    try{localStorage.setItem(SYNC_KEY,JSON.stringify({v:FMT_VER,devId:_devId,devName:_devName,hashes:_hashes,lastPull:_lastPull,mainTs:_mainTs,migMainTs:_migMainTs,lastSnapAt:_lastSnapAt}));}catch(e){}
+    try{localStorage.setItem(SYNC_KEY,JSON.stringify({v:FMT_VER,devId:_devId,devName:_devName,lastPull:_lastPull,mainTs:_mainTs,migMainTs:_migMainTs,lastSnapAt:_lastSnapAt}));}catch(e){}
   },200);
 }
 function loadSyncMeta(){
@@ -463,6 +464,8 @@ function loadFromStorage(){
   }catch(e){console.error("读取本地数据失败:",e);return false;}
   if(!d||!d.items||!Array.isArray(d.items))return false;
   items=d.items;pipe=Array.isArray(d.pipe)?d.pipe:[];lastSync=d.lastSync||"";_savedAt=d.savedAt||0;
+  // 新版把哈希表和数据存在一起；老存档没有这一项时沿用 loadSyncMeta 读到的那份
+  if(d.hashes&&typeof d.hashes==="object")_hashes=d.hashes;
   try{applySeriesSubs(d.seriesSubs);}catch(e){console.error("分类恢复失败:",e);}
   try{
     shipNotes=Array.isArray(d.shipNotes)?d.shipNotes:[];
@@ -499,6 +502,11 @@ function trashRestore(idx){
   else if(e.type==="sn"){if(!shipNotes.some(x=>x.sid===o.sid)){o.id=snNextId++;shipNotes.unshift(o);shipNotes.sort((a,b)=>String(b.no||"").localeCompare(String(a.no||"")));}}
   else if(e.type==="cust"){if(!customers.some(x=>x.cid===o.cid)){o.id=custNextId++;customers.push(o);}}
   else if(e.type==="pipe"){if(!pipe.some(x=>x.pid===o.pid)){o.id=nextPipeId++;pipe.push(o);}}
+  else if(e.type==="log"){
+    const it=items.find(x=>x.iid===o.iid);
+    if(!it){alert("这条记录所属的产品已经不在了，无法找回");return;}
+    if(!it.logs.some(x=>x.uid===o.uid)){const lg=Object.assign({},o);delete lg.iid;delete lg._item;it.logs.push(lg);recalcItem(it);}
+  }
   t.splice(idx,1);try{localStorage.setItem(TRASH_KEY,JSON.stringify(t));}catch(err){}
   saveState();render();
 }
@@ -694,6 +702,7 @@ async function pushNow(){
   }catch(e){ok=false;_lastErr=String(e.message||e);_retryN++;console.error("上传失败:",e);}
   sbSaving=false;_pushInFlight=false;
   try{_pendingCount=computePending().length;}catch(e){}
+  if(pushed>0)saveLocalOnly();
   saveSyncMeta();updateStatus();
   if(!ok){schedulePush(Math.min(60000,3000*Math.pow(2,Math.min(_retryN,5))));}
   else if(_pushQueued||_pendingCount>0){_pushQueued=false;schedulePush(300);}
@@ -704,7 +713,7 @@ async function pushNow(){
 async function pullNow(full){
   if(!sbClient||!sbConnected||_pullInFlight)return;
   _pullInFlight=true;
-  let changed=false;const affected=new Set();
+  let changed=false,dataRows=0;const affected=new Set();
   try{
     // 用 10 秒重叠窗口防止服务器事务提交乱序漏掉记录；重复的行靠 _seen 去重
     let since=full||!_lastPull?"":new Date(Math.max(0,tsNum(_lastPull)-10000)).toISOString();
@@ -719,6 +728,7 @@ async function pullNow(full){
         if(tsNum(r.updated_at)>tsNum(cursor))cursor=r.updated_at;
         if(_seen[r.data_key]===r.updated_at)continue;
         _seen[r.data_key]=r.updated_at;
+        if(r.data_key.indexOf("dev:")!==0)dataRows++;
         const p=parsePayload(r.payload);
         try{if(applyRow(r.data_key,p,r.updated_at,affected))changed=true;}catch(e){console.error("应用云端记录失败",r.data_key,e);}
       }
@@ -734,6 +744,7 @@ async function pullNow(full){
   _pullInFlight=false;
   if(affected.size){affected.forEach(iid=>{const it=items.find(x=>x.iid===iid);if(it)recalcItem(it);});}
   if(changed){recalcCustomerOrders();afterRemoteChange();}
+  else if(dataRows>0)saveLocalOnly(); // 数据没变但哈希表更新了，也要落盘
   saveSyncMeta();updateStatus();
 }
 function afterRemoteChange(){
@@ -773,7 +784,7 @@ function applyRow(key,p,ts,affected){
   if(type==="log"){
     if(p.del){
       _hashes[key]="DEL";let hit=false;
-      for(const it of items){const ix=(it.logs||[]).findIndex(x=>x.uid===id);if(ix>=0){it.logs.splice(ix,1);affected.add(it.iid);hit=true;break;}}
+      for(const it of items){const ix=(it.logs||[]).findIndex(x=>x.uid===id);if(ix>=0){trashPut("log",Object.assign({},it.logs[ix],{iid:it.iid,_item:(it.s||"")+" "+(it.c||"")}));it.logs.splice(ix,1);affected.add(it.iid);hit=true;break;}}
       for(const o in _orphans){_orphans[o]=_orphans[o].filter(x=>x.uid!==id);}
       return hit;
     }
@@ -782,7 +793,8 @@ function applyRow(key,p,ts,affected){
     if(!it){_hashes[key]=h;if(_hashes["item:"+iid]!=="DEL"){(_orphans[iid]=_orphans[iid]||[]).push(lg);}return false;}
     const ex=it.logs.findIndex(x=>x.uid===lg.uid);
     if(ex>=0){if(isPendingKey(key))return false;it.logs[ex]=lg;}
-    else it.logs.push(lg);
+    else{if(_hashes[key]==="X")return false; // 本机刚删掉这条记录、删除标记还没传上去
+      it.logs.push(lg);}
     _hashes[key]=h;affected.add(iid);return true;
   }
   if(type==="sn"){
@@ -1319,6 +1331,10 @@ if(shipNotes.length&&!customers.length){
 ensureIds();items.forEach(recalcItem);recalcCustomerOrders();
 
 let V="dash",selId=null,srch="",serF="全部",stF="全部",subCatF="全部",ptab="all",modal=null,delMode=false;
+// 出库用途：手动出库时选择，统计页按它分类
+const PURPOSES=["淘宝","经销商","学校客户先货后款","海外客户","研发&生产","其他"];
+const PURPOSE_COLORS={"淘宝":"#f97316","经销商":"#60a5fa","学校客户先货后款":"#f43f5e","海外客户":"#34d399","研发&生产":"#c084fc","其他":"#6b7280","未标记":"#374151"};
+function escHtml(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 window._composing=false;
 // Get all unique categories (dynamic)
 function getCats(){
@@ -1913,7 +1929,7 @@ function rDetail(){
   // Logs
   h+=`<div class="card" style="cursor:default"><div style="font-size:12px;font-weight:600;color:#9ca3af;margin-bottom:6px">📋 出入库记录</div>`;
   if(!d.logs.length)h+=`<div style="font-size:11px;color:#4b5563;text-align:center;padding:8px">暂无</div>`;
-  else d.logs.slice().reverse().forEach(l=>{h+=`<div style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid #1a1d27;font-size:11px;flex-wrap:wrap"><span style="color:${l.adj?"#a78bfa":(l.tp==="in"?"#34d399":"#f87171")};font-weight:600">${l.adj?"✎调":(l.tp==="in"?"▲入":"▼出")}</span><span style="color:#fff">×${fmtQty(l.qt)}</span><span style="color:#4b5563">${fmtQty(l.pv)}→${fmtQty(l.nx)}</span>${l.bt?`<span style="color:#818cf8;font-size:9px">${l.bt}</span>`:""}${l.purpose?`<span style="color:#6b7280;font-size:9px">${l.purpose}</span>`:""}${l.sn?`<span style="color:#60a5fa;font-size:9px;cursor:pointer" onclick="openSNByNo('${l.sn}')">📋${l.sn}</span>`:""}${l.dev?`<span style="color:#374151;font-size:9px">${l.dev}</span>`:""}<span style="color:#4b5563;margin-left:auto">${l.dt}</span></div>`;});
+  else d.logs.slice().reverse().forEach(l=>{h+=`<div style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid #1a1d27;font-size:11px;flex-wrap:wrap"><span style="color:${l.adj?"#a78bfa":(l.tp==="in"?"#34d399":"#f87171")};font-weight:600">${l.adj?"✎调":(l.tp==="in"?"▲入":"▼出")}</span><span style="color:#fff">×${fmtQty(l.qt)}</span><span style="color:#4b5563">${fmtQty(l.pv)}→${fmtQty(l.nx)}</span>${l.bt?`<span style="color:#818cf8;font-size:9px">${l.bt}</span>`:""}${l.purpose?`<span style="color:#6b7280;font-size:9px">${l.purpose}</span>`:""}${l.sn?`<span style="color:#60a5fa;font-size:9px;cursor:pointer" onclick="openSNByNo('${l.sn}')">📋${l.sn}</span>`:""}${l.dev?`<span style="color:#374151;font-size:9px">${l.dev}</span>`:""}<span style="color:#4b5563;margin-left:auto">${l.dt}</span><button onclick="openLogEdit(${d.id},'${String(l.uid).replace(/['\\]/g,"")}')" title="修改用途/日期/备注，或删除" style="background:none;border:1px solid #2a2e3e;color:#9ca3af;border-radius:4px;font-size:11px;line-height:1;padding:3px 7px;cursor:pointer">✎</button></div>`;});
   h+=`</div></div>`;return h;
 }
 
@@ -1928,12 +1944,75 @@ function rInOut(){
   const curExtB=d.eb||genExtBatch(d.c,d.b,d.ln);
   h+=`<div style="padding:8px 10px;border-radius:6px;background:#1e3a5f30;border:1px solid #2563eb30;margin-bottom:10px"><div style="font-size:10px;color:#60a5fa;margin-bottom:2px">🏷️ 对应客户批号</div><div id="ioExtBat" style="font-size:16px;font-weight:700;color:#fff;font-family:monospace;letter-spacing:1px">${curExtB||"—"}</div></div>`;
   h+=`<div class="form-row"><div class="form-label">日期</div><input class="inp" type="date" id="ioDt" value="${todayStr()}"></div>`;
-  if(!isIn){h+=`<div class="form-row"><div class="form-label">出库用途 *</div><select class="inp" id="ioPurpose"><option value="淘宝">淘宝</option><option value="经销商">经销商</option><option value="海外客户">海外客户</option><option value="研发&生产">研发&生产</option><option value="其他">其他</option></select></div>`;}
+  if(!isIn){h+=`<div class="form-row"><div class="form-label">出库用途 *</div><select class="inp" id="ioPurpose"><option value="">请选择用途…</option>${PURPOSES.map(p=>`<option value="${p}">${p}</option>`).join("")}</select></div>`;}
   h+=`<div class="form-row"><div class="form-label">备注</div><textarea class="inp" id="ioNt" rows="2" style="resize:vertical"></textarea></div>`;
   h+=`<button class="btn" style="background:${cl}" onclick="doIO()">确认${isIn?"入库":"出库"}</button></div>`;
   return h;
 }
 
+// ═══ 出入库记录：修改 / 删除 ═══
+function findLog(itemId,uid){const d=items.find(i=>i.id===itemId);if(!d)return{};const lg=(d.logs||[]).find(x=>String(x.uid).replace(/['\\]/g,"")===uid);return{d,lg};}
+function closeLogEdit(){const e=document.getElementById("logOv");if(e)e.remove();}
+function logKind(lg){return lg.adj?"调整":(lg.tp==="in"?"入库":"出库");}
+function openLogEdit(itemId,uid){
+  const{d,lg}=findLog(itemId,uid);if(!lg)return;
+  closeLogEdit();
+  const isOut=lg.tp==="out"&&!lg.adj;
+  const opts=PURPOSES.concat(lg.purpose&&PURPOSES.indexOf(lg.purpose)<0?[lg.purpose]:[]);
+  const ov=document.createElement("div");ov.className="overlay";ov.id="logOv";
+  ov.innerHTML=`<div class="modal" style="text-align:left">
+    <div style="font-size:15px;font-weight:700;color:#fff;margin-bottom:4px">修改这条${logKind(lg)}记录</div>
+    <div style="font-size:12px;color:#9ca3af;margin-bottom:14px">${escHtml(d.s)} ${escHtml(d.c)} · ${logKind(lg)} ×${fmtQty(lg.qt)}（${fmtQty(lg.pv)}→${fmtQty(lg.nx)}）${lg.dev?" · "+escHtml(lg.dev):""}</div>
+    ${isOut?`<div class="form-row"><div class="form-label">出库用途</div><select class="inp" id="le_purpose"><option value="">未标记</option>${opts.map(p=>`<option value="${escHtml(p)}" ${lg.purpose===p?"selected":""}>${escHtml(p)}</option>`).join("")}</select></div>`:""}
+    <div class="form-row"><div class="form-label">日期</div><input class="inp" type="date" id="le_dt" value="${escHtml(lg.dt||"")}"></div>
+    <div class="form-row"><div class="form-label">备注</div><textarea class="inp" id="le_nt" rows="2" style="resize:vertical">${escHtml(lg.nt||"")}</textarea></div>
+    <div style="font-size:11px;color:#6b7280;margin-bottom:12px">数量不能直接改：数量登记错了，请删除这条再重新登记。</div>
+    <div style="display:flex;gap:10px">
+      <button class="btn" style="background:#374151;flex:1" onclick="closeLogEdit()">取消</button>
+      <button class="btn" style="background:#2563eb;flex:1" onclick="saveLogEdit(${itemId},'${uid}')">保存</button>
+    </div>
+    <button class="btn" style="background:none;border:1px solid #7f1d1d;color:#f87171;margin-top:12px" onclick="askDeleteLog(${itemId},'${uid}')">删除这条记录…</button>
+  </div>`;
+  document.body.appendChild(ov);
+}
+function saveLogEdit(itemId,uid){
+  const{d,lg}=findLog(itemId,uid);if(!lg)return closeLogEdit();
+  const pe=document.getElementById("le_purpose"),de=document.getElementById("le_dt"),ne=document.getElementById("le_nt");
+  if(pe)lg.purpose=pe.value;
+  if(de&&de.value)lg.dt=de.value;
+  if(ne)lg.nt=ne.value;
+  closeLogEdit();recalcItem(d);saveState();render();
+}
+function askDeleteLog(itemId,uid){
+  const{d,lg}=findLog(itemId,uid);if(!lg)return closeLogEdit();
+  const m=document.querySelector("#logOv .modal");if(!m)return;
+  const now=roundQty(d.n),after=roundQty(d.n-logDelta(lg));
+  const isOut=lg.tp==="out"&&!lg.adj;
+  // 这条记录之后做过盘点/手动改库存 → 现在的库存数是盘点出来的，删除时一般不应该再把库存加回去
+  const later=(d.logs||[]).filter(x=>x.adj&&x!==lg&&logSortKey(x)>logSortKey(lg));
+  const counted=isOut&&later.length>0;
+  const btnDel=`<button class="btn" style="background:${counted?"#374151":"#dc2626"};margin-bottom:8px" onclick="deleteLog(${itemId},'${uid}')">删除记录，库存 ${fmtQty(now)} → ${fmtQty(after)}</button>`;
+  const btnKeep=isOut?`<button class="btn" style="background:${counted?"#2563eb":"#374151"};margin-bottom:8px" onclick="uncountLog(${itemId},'${uid}')">不算出库，库存保持 ${fmtQty(now)}</button>`:"";
+  m.innerHTML=`<div style="font-size:15px;font-weight:700;color:#f87171;margin-bottom:4px">删除这条${logKind(lg)}记录？</div>
+    <div style="font-size:12px;color:#9ca3af;margin-bottom:12px">${escHtml(d.s)} ${escHtml(d.c)} · ${logKind(lg)} ×${fmtQty(lg.qt)} · ${escHtml(lg.dt||"")}${lg.purpose?" · "+escHtml(lg.purpose):""}</div>
+    ${counted?`<div style="font-size:12px;color:#fbbf24;background:#78350f40;border:1px solid #92400e;border-radius:8px;padding:8px 10px;margin-bottom:12px;line-height:1.6">这条记录之后（${escHtml(later[later.length-1].dt||"")}）盘点改过库存数，现在的 ${fmtQty(now)} 是盘点出来的。只是不想让它算进出库统计的话，选「不算出库」。</div>`:""}
+    ${counted?btnKeep+btnDel:btnDel+btnKeep}
+    <div style="font-size:11px;color:#6b7280;margin:2px 0 12px;line-height:1.6">删除的记录会进「同步 → 回收站」，可以找回。${isOut?"「不算出库」会把它留在记录里并标成调整，库存不变。":""}</div>
+    <button class="btn" style="background:none;border:1px solid #2a2e3e;color:#9ca3af" onclick="closeLogEdit()">取消</button>`;
+}
+function deleteLog(itemId,uid){
+  const{d,lg}=findLog(itemId,uid);if(!lg)return closeLogEdit();
+  trashPut("log",Object.assign({},lg,{iid:d.iid,_item:(d.s||"")+" "+(d.c||"")}));
+  d.logs.splice(d.logs.indexOf(lg),1);
+  const k="log:"+lg.uid;if(_hashes[k]!==undefined&&_hashes[k]!=="DEL")_hashes[k]="X"; // 让同步层把云端这条记录标记删除
+  shipNotes.forEach(sn=>{if(Array.isArray(sn.logUids)&&sn.logUids.indexOf(lg.uid)>=0)sn.logUids=sn.logUids.filter(u=>u!==lg.uid);});
+  recalcItem(d);closeLogEdit();saveState();render();
+}
+function uncountLog(itemId,uid){
+  const{d,lg}=findLog(itemId,uid);if(!lg)return closeLogEdit();
+  lg.adj=1;lg.nt=(lg.nt?lg.nt+" · ":"")+"原出库记录，已改为不计入出库统计";
+  recalcItem(d);closeLogEdit();saveState();render();
+}
 function openSNByNo(no){const sn=shipNotes.find(s=>s.no===no);if(!sn)return alert("未找到出库单 "+no);selId=sn.id;V="snview";render();}
 function startIO(id,tp){selId=id;modal={tp};V="inout";render();}
 function doIO(){
@@ -1942,6 +2021,7 @@ function doIO(){
   const bt=document.getElementById("ioBat").value,dt=document.getElementById("ioDt").value;
   const nt=document.getElementById("ioNt")?document.getElementById("ioNt").value:"";
   const purpose=document.getElementById("ioPurpose")?document.getElementById("ioPurpose").value:"";
+  if(modal.tp==="out"&&!purpose)return alert("请选择出库用途");
   if(modal.tp==="out"&&qt>roundQty(d.n)&&!confirm("当前库存只有 "+fmtQty(d.n)+"，出库 "+fmtQty(qt)+" 后库存会变成负数。\n确定要继续吗？（负数说明之前的入库没登记，可之后用「编辑」修正）"))return;
   const pv=roundQty(d.n),nx=roundQty(modal.tp==="in"?d.n+qt:d.n-qt);
   if(modal.tp==="in"&&bt){d.b=bt;d.eb=genExtBatch(d.c,bt,d.ln);}
@@ -1984,12 +2064,12 @@ function getCatName(c){
 function startSNFromIO(itemId,qty,batch,dt,uid){
   const d=items.find(i=>i.id===itemId);if(!d)return;
   const eb=d.eb||genExtBatch(d.c,d.b,d.ln);
-  // fromIO：库存已在出库时扣过，出库单保存时默认不再扣；ioUid 用于把出库记录和出库单关联起来（批次溯源）
-  snDraft={to_name:"",to_phone:"",to_addr:"",ship_dt:dt||todayStr(),note:"",pack:"纸盒包装",fromIO:true,ioUids:uid?[uid]:[],deduct:false,purpose:"",lines:[{k:d.k,eb:eb,name:getCatName(d.c)+" "+d.s+(d.f&&d.f!=="无"?" "+d.f:""),spec:d.spec||"10ml 2.5wt%",unit:"瓶",qty,iid:d.iid}]};
+  // 出库单只是单据，不改库存。fromIO：由刚才的手动出库生成；ioUids 用于把那条出库记录和出库单关联起来（批次溯源）
+  snDraft={to_name:"",to_phone:"",to_addr:"",ship_dt:dt||todayStr(),note:"",pack:"纸盒包装",fromIO:true,ioUids:uid?[uid]:[],lines:[{k:d.k,eb:eb,name:getCatName(d.c)+" "+d.s+(d.f&&d.f!=="无"?" "+d.f:""),spec:d.spec||"10ml 2.5wt%",unit:"瓶",qty,iid:d.iid}]};
   V="snform";render();
 }
 function startNewSN(){
-  snDraft={to_name:"",to_phone:"",to_addr:"",ship_dt:todayStr(),note:"",pack:"纸盒包装",fromIO:false,deduct:true,purpose:"经销商",lines:[{k:"",eb:"",name:"",spec:"10ml 2.5wt%",unit:"瓶",qty:1}]};
+  snDraft={to_name:"",to_phone:"",to_addr:"",ship_dt:todayStr(),note:"",pack:"纸盒包装",fromIO:false,lines:[{k:"",eb:"",name:"",spec:"10ml 2.5wt%",unit:"瓶",qty:1}]};
   V="snform";render();
 }
 function rSNForm(){
@@ -2022,17 +2102,8 @@ function rSNForm(){
     h+=`</div></div>`;
   });
   h+=`</div>`;
-  // Stock deduction
-  h+=`<div class="card" style="cursor:default;border-color:${snDraft.deduct?"#dc262660":"#1e2130"}"><div style="font-size:13px;font-weight:600;color:#f87171;margin-bottom:8px">📉 库存扣减</div>`;
-  if(snDraft.fromIO){
-    h+=`<div style="font-size:12px;color:#34d399;margin-bottom:6px">✓ 这张出库单来自刚才的出库操作，库存已经扣过，保存时不会重复扣减</div>`;
-    h+=`<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#9ca3af;cursor:pointer"><input type="checkbox" id="sn_deduct" ${snDraft.deduct?"checked":""} onchange="syncSNDraft();render()" style="width:16px;height:16px"> 后来补加的明细行也扣库存（已扣过的首行不会重复）</label>`;
-  }else{
-    h+=`<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#e5e7eb;cursor:pointer;margin-bottom:8px"><input type="checkbox" id="sn_deduct" ${snDraft.deduct?"checked":""} onchange="syncSNDraft();render()" style="width:16px;height:16px"> 保存出库单时按明细自动扣减库存（按货号+批号匹配产品）</label>`;
-    h+=`<div style="font-size:11px;color:#6b7280;margin-bottom:6px">勾选后每一行明细都会生成一条出库记录，库存自动减少；不勾选则只保存单据，库存不变</div>`;
-  }
-  h+=`<div class="form-row" style="margin-top:6px"><div class="form-label">出库用途（用于统计）</div><select class="inp" id="sn_purpose">${["经销商","淘宝","海外客户","研发&生产","其他"].map(p=>`<option value="${p}" ${snDraft.purpose===p?"selected":""}>${p}</option>`).join("")}</select></div>`;
-  h+=`</div>`;
+  // 出库单只是发货单据，不改库存
+  h+=`<div style="font-size:11px;color:${snDraft.fromIO?"#34d399":"#6b7280"};margin:0 2px 10px">${snDraft.fromIO?"✓ 由刚才的出库生成，保存后会和那条出库记录关联":"出库单只是发货单据，不会改库存；库存请在产品页点「出库」登记"}</div>`;
   // Other info
   h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#9ca3af;margin-bottom:8px">📝 其他信息</div>`;
   h+=`<div class="form-row"><div class="form-label">外包装</div><input class="inp" id="sn_pack" value="${snDraft.pack}"></div>`;
@@ -2048,8 +2119,6 @@ function syncSNDraft(){
   const gv=id=>{const e=document.getElementById(id);return e?e.value:"";};
   snDraft.to_name=gv("sn_name");snDraft.to_phone=gv("sn_phone");snDraft.to_addr=gv("sn_addr");
   snDraft.pack=gv("sn_pack");snDraft.ship_dt=gv("sn_dt");snDraft.note=gv("sn_note");
-  const dd=document.getElementById("sn_deduct");if(dd)snDraft.deduct=dd.checked;
-  const pp=document.getElementById("sn_purpose");if(pp)snDraft.purpose=pp.value;
   document.querySelectorAll(".sn-f").forEach(el=>{
     const idx=parseInt(el.dataset.idx),key=el.dataset.key;
     if(snDraft.lines[idx])snDraft.lines[idx][key]=key==="qty"?(roundQty(parseFloat(el.value))||1):el.value;
@@ -2159,7 +2228,7 @@ function rCustListBody(){
 function newSNForCustomer(cid){
   const c=customers.find(x=>x.id===cid);if(!c)return;
   snDraft={to_name:c.name,to_phone:c.phone||"",to_addr:c.addr||"",
-    ship_dt:todayStr(),note:c.note||"",pack:c.pack||"纸盒包装",fromIO:false,deduct:true,purpose:"经销商",
+    ship_dt:todayStr(),note:c.note||"",pack:c.pack||"纸盒包装",fromIO:false,
     lines:[{k:"",eb:"",name:"",spec:"10ml 2.5wt%",unit:"瓶",qty:1}]};
   V="snform";render();
 }
@@ -2200,15 +2269,6 @@ function delCust(cid){
   document.body.appendChild(ov);
 }
 
-// 按货号(+批号)找产品：优先货号+客户批号都匹配，其次货号匹配且有库存，再其次货号匹配
-function findItemForLine(ln){
-  if(ln.iid){const d=items.find(i=>i.iid===ln.iid);if(d)return d;}
-  const k=String(ln.k||"").trim();if(!k)return null;
-  const cands=items.filter(i=>String(i.k||"").trim()===k);
-  if(!cands.length)return null;
-  const eb=String(ln.eb||"").trim();
-  return cands.find(i=>eb&&(i.eb===eb||i.b===eb))||cands.find(i=>(i.n||0)>0)||cands[0];
-}
 function snNo(){
   const d=new Date(serverNow());const p=v=>String(v).padStart(2,"0");
   return"SN"+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds());
@@ -2221,19 +2281,6 @@ function doSaveSN(){
   const draft=Object.assign({},snDraft);
   const ioUids=draft.ioUids||[];delete draft.ioUids;
   const sn={id:snNextId++,sid:newUid("S"),no,created:nowStr(),dev:_devName,...draft};
-  // 库存扣减：每行生成一条出库记录（来自出库操作的首行已扣过，跳过）
-  const missing=[];const deducted=[];
-  if(sn.deduct){
-    sn.lines.forEach((ln,idx)=>{
-      if(sn.fromIO&&idx===0)return;
-      const d=findItemForLine(ln);const qt=roundQty(ln.qty);
-      if(!d||!qt){missing.push(ln.k||("第"+(idx+1)+"行"));return;}
-      const pv=roundQty(d.n),nx=roundQty(d.n-qt);
-      const uid=newUid();
-      d.logs.push({uid,tp:"out",qt,bt:d.b||"",dt:sn.ship_dt||todayStr(),pv,nx,eb:ln.eb||d.eb||"",nt:"出库单 "+no+" · "+sn.to_name,purpose:sn.purpose||"",sn:no,ts:serverNow(),dev:_devName});
-      recalcItem(d);ioUids.push(uid);deducted.push(d.s+" "+d.c+" ×"+fmtQty(qt)+(d.n<0?"（⚠ 库存变成 "+fmtQty(d.n)+"，可能有入库没登记）":""));
-    });
-  }
   // 把出库记录和出库单互相关联（批次溯源）
   ioUids.forEach(uid=>{items.forEach(d=>{const lg=(d.logs||[]).find(x=>x.uid===uid);if(lg){lg.sn=no;if(!lg.nt||lg.nt.indexOf("出库单")<0)lg.nt=(lg.nt?lg.nt+" · ":"")+"出库单 "+no;}});});
   sn.logUids=ioUids;
@@ -2242,9 +2289,6 @@ function doSaveSN(){
   recalcCustomerOrders();
   snDraft=null;selId=sn.id;
   saveState();V="snview";render();
-  if(sn.deduct&&(deducted.length||missing.length)){
-    setTimeout(()=>{alert("出库单 "+no+" 已保存"+(deducted.length?"\n\n已扣减库存：\n"+deducted.join("\n"):"")+(missing.length?"\n\n⚠ 以下货号在库存里没找到对应产品，未扣减，请手动处理：\n"+missing.join("、"):""));},200);
-  }
 }
 function rSNList(){
   let h=`<div style="padding:16px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px"><div style="font-size:17px;font-weight:700;color:#fff">📋 出库单列表</div><button class="sm" style="background:#2563eb;padding:6px 14px" onclick="startNewSN()">+ 新建</button></div>`;
@@ -2283,7 +2327,7 @@ function rSNView(){
   h+=`</div>`;
   if(sn.note)h+=`<div style="font-size:11px;color:#9ca3af;margin-top:8px;white-space:pre-wrap">${sn.note}</div>`;
   const linked=(sn.logUids||[]).length;
-  h+=`<div style="font-size:11px;margin-top:8px;color:${linked?"#34d399":"#9ca3af"}">${linked?`✓ 已关联 ${linked} 条出库记录（库存已扣减）`:(sn.deduct===false&&!sn.fromIO?"○ 保存时未扣减库存（仅单据）":"")}${sn.purpose?` · 用途：${sn.purpose}`:""}</div>`;
+  h+=`<div style="font-size:11px;margin-top:8px;color:${linked?"#34d399":"#9ca3af"}">${linked?`✓ 已关联 ${linked} 条出库记录`:"出库单只是单据，不影响库存"}</div>`;
   h+=`<div style="font-size:10px;color:#4b5563;margin-top:8px;border-top:1px solid #1e2130;padding-top:6px">创建时间: ${sn.created}${sn.dev?" · "+sn.dev:""}</div></div>`;
   h+=`</div>`;return h;
 }
@@ -2529,15 +2573,16 @@ function rTrash(){
   const t=trashList();
   let h=`<div style="padding:16px"><button onclick="V='sync';render()" style="background:none;border:none;color:#6b7280;font-size:12px;cursor:pointer;margin-bottom:10px">← 返回同步页</button>`;
   h+=`<div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:4px">🗑️ 回收站（本机）</div>`;
-  h+=`<div style="font-size:11px;color:#6b7280;margin-bottom:14px">在任意电脑上删除的产品/出库单/客户/研发项目，这台电脑都会留一份副本（最多 60 条），误删可一键找回</div>`;
+  h+=`<div style="font-size:11px;color:#6b7280;margin-bottom:14px">在任意电脑上删除的产品/出库单/客户/研发项目/出入库记录，这台电脑都会留一份副本（最多 60 条），误删可一键找回</div>`;
   if(!t.length){h+=`<div style="text-align:center;padding:30px;color:#4b5563">回收站是空的</div></div>`;return h;}
-  const tn={item:"产品",sn:"出库单",cust:"客户",pipe:"研发项目"};
+  const tn={item:"产品",sn:"出库单",cust:"客户",pipe:"研发项目",log:"出入库记录"};
   t.forEach((e,i)=>{
     const o=e.obj||{};
     let title="";
     if(e.type==="item")title=`${o.s||""} ${o.c||""} ${o.f&&o.f!=="无"?o.f:""} · ${o.k||o.m||""} · 库存 ${fmtQty(o.n)} · 记录 ${(o.logs||[]).length} 条`;
     else if(e.type==="sn")title=`${o.no||""} · ${o.to_name||""} · ${(o.lines||[]).length} 项`;
     else if(e.type==="cust")title=`${o.name||""} · ${o.phone||""}`;
+    else if(e.type==="log")title=`${o._item||""} · ${o.adj?"调整":(o.tp==="in"?"入库":"出库")} ×${fmtQty(o.qt)} · ${o.dt||""}${o.purpose?" · "+o.purpose:""}（找回后库存会相应变化）`;
     else title=o.nm||"";
     h+=`<div class="card" style="cursor:default;display:flex;align-items:center;gap:10px"><div style="flex:1;min-width:0"><div style="font-size:11px;color:#f87171">${tn[e.type]||e.type} · 删除于 ${new Date(e.at).toLocaleString("zh-CN")}</div><div style="font-size:13px;color:#e5e7eb;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${title}</div></div><button class="sm" style="background:#059669" onclick="trashRestore(${i})">找回</button></div>`;
   });
@@ -2597,128 +2642,150 @@ function confirmDisconnect(){
   updateStatus();render();
 }
 
-// ═══ 出库统计 STATS MODULE ═══
-function rStats(){
+// ═══ 出库统计 ═══
+// 统计口径：产品页「出库」登记的记录（盘点/编辑页改库存记为「调整」，不算出库；出库单只是单据，不算出库）
+let statPeriod="month",statPurpose="";
+const STAT_PERIODS=[["month","本月"],["lastmonth","上月"],["m3","近3个月"],["year","今年"],["all","全部"]];
+// 年月键 YYYY-MM，按本地时间算（原来用 toISOString 会按 UTC 算，在中国时区整体错位一个月）
+function ymKey(y,m){const d=new Date(y,m,1);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");}
+function statsData(period){
   const nowMs=serverNow();const now=new Date(nowMs);
   const todayS=todayStr();
-  const weekAgo=fmtDate(nowMs-7*864e5);
-  const monthStart=todayS.slice(0,7)+"-01";
-  const yearStart=now.getFullYear()+"-01-01";
-
-  // Collect all outbound logs from all items（盘点调整不算出库）
+  const y=now.getFullYear(),m=now.getMonth();
+  const weekStart=fmtDate(nowMs-((now.getDay()+6)%7)*864e5); // 本周一
+  const monthKey=ymKey(y,m),monthStart=monthKey+"-01";
+  const lastMonthKey=ymKey(y,m-1);
+  const m3Start=ymKey(y,m-2)+"-01";
+  const yearStart=y+"-01-01";
+  const snByNo={};(shipNotes||[]).forEach(sn=>{if(sn.no)snByNo[sn.no]=sn;});
   const outLogs=[];
-  items.forEach(d=>{
-    (d.logs||[]).forEach(lg=>{
-      if(lg.tp==="out"&&lg.dt&&!lg.adj){outLogs.push({...lg,item:d});}
-    });
-  });
-
-  // Time period stats
-  const todayOut=outLogs.filter(l=>l.dt===todayS);
-  const weekOut=outLogs.filter(l=>l.dt>=weekAgo);
-  const monthOut=outLogs.filter(l=>l.dt>=monthStart);
-  const yearOut=outLogs.filter(l=>l.dt>=yearStart);
-  const sumQty=arr=>roundQty(arr.reduce((s,l)=>s+(l.qt||0),0));
-
-  let h=`<div style="padding:16px"><div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:14px">📊 出库统计</div>`;
+  items.forEach(d=>{(d.logs||[]).forEach(lg=>{
+    if(lg.tp==="out"&&lg.dt&&!lg.adj)outLogs.push(Object.assign({},lg,{item:d,cust:lg.sn&&snByNo[lg.sn]?String(snByNo[lg.sn].to_name||"").trim():""}));
+  });});
+  const sum=arr=>roundQty(arr.reduce((s,l)=>s+(Number(l.qt)||0),0));
+  const pack=arr=>({qty:sum(arr),count:arr.length});
+  const cards={
+    today:pack(outLogs.filter(l=>l.dt===todayS)),
+    week:pack(outLogs.filter(l=>l.dt>=weekStart&&l.dt<=todayS)),
+    month:pack(outLogs.filter(l=>l.dt.slice(0,7)===monthKey)),
+    year:pack(outLogs.filter(l=>l.dt>=yearStart)),
+  };
+  // 近 6 个月
+  const months=[];
+  for(let i=5;i>=0;i--){const key=ymKey(y,m-i);months.push({key,label:parseInt(key.slice(5))+"月",qty:0,count:0});}
+  const mIdx={};months.forEach(x=>{mIdx[x.key]=x;});
+  outLogs.forEach(l=>{const x=mIdx[l.dt.slice(0,7)];if(x){x.qty+=Number(l.qt)||0;x.count++;}});
+  months.forEach(x=>{x.qty=roundQty(x.qty);});
+  // 所选时间段
+  const inRange={month:l=>l.dt.slice(0,7)===monthKey,lastmonth:l=>l.dt.slice(0,7)===lastMonthKey,m3:l=>l.dt>=m3Start,year:l=>l.dt>=yearStart,all:()=>true}[period]||(()=>true);
+  const pLogs=outLogs.filter(inRange);
+  const prodMap={};
+  pLogs.forEach(l=>{const k=l.item.id;if(!prodMap[k])prodMap[k]={item:l.item,qty:0,count:0};prodMap[k].qty+=Number(l.qt)||0;prodMap[k].count++;});
+  const top=Object.values(prodMap).map(p=>{p.qty=roundQty(p.qty);return p;}).sort((a,b)=>b.qty-a.qty||b.count-a.count).slice(0,10);
+  const purpMap={};
+  pLogs.forEach(l=>{const p=l.purpose||"未标记";if(!purpMap[p])purpMap[p]={name:p,qty:0,count:0};purpMap[p].qty+=Number(l.qt)||0;purpMap[p].count++;});
+  const purps=Object.values(purpMap).map(p=>{p.qty=roundQty(p.qty);return p;}).sort((a,b)=>b.qty-a.qty||b.count-a.count);
+  const byNew=(a,b)=>logSortKey(b).localeCompare(logSortKey(a));
+  return{cards,months,top,purps,total:pack(pLogs),pLogs:pLogs.slice().sort(byNew),recent:outLogs.slice().sort(byNew).slice(0,15)};
+}
+function setStatPeriod(p){statPeriod=p;statPurpose="";render();}
+function setStatPurpose(p){statPurpose=statPurpose===p?"":p;render();}
+function statLogRow(l){
+  const col=PURPOSE_COLORS[l.purpose||"未标记"]||"#6b7280";
+  const ptag=`<span style="font-size:10px;padding:1px 5px;border-radius:3px;background:${col}20;color:${col};white-space:nowrap">${escHtml(l.purpose||"未标记")}</span>`;
+  const extra=[l.cust?escHtml(l.cust):"",l.sn?"📋"+escHtml(l.sn):"",(l.nt&&!/^出库单 SN\d+$/.test(l.nt))?escHtml(l.nt):""].filter(Boolean).join(" · ");
+  return`<div style="padding:6px 0;border-bottom:1px solid #151821;font-size:12px;cursor:pointer" onclick="selId=${l.item.id};V='detail';render()"><div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><div style="color:#e5e7eb;min-width:0">${escHtml(l.item.s)} <span style="color:#6b7280">${escHtml(l.item.c)}${l.item.f&&l.item.f!=="无"?" "+escHtml(l.item.f):""}</span> ${ptag}</div><div style="white-space:nowrap"><span style="color:#f87171;font-weight:600">-${fmtQty(l.qt)}</span> <span style="color:#4b5563">${escHtml(l.dt)}</span></div></div>${extra?`<div style="font-size:10px;color:#6b7280;margin-top:2px;overflow-wrap:anywhere">${extra}</div>`:""}</div>`;
+}
+function rStats(){
+  const S=statsData(statPeriod);
+  const pLabel=(STAT_PERIODS.find(p=>p[0]===statPeriod)||STAT_PERIODS[0])[1];
+  let h=`<div style="padding:16px"><div style="font-size:17px;font-weight:700;color:#fff;margin-bottom:4px">📊 出库统计</div>`;
+  h+=`<div style="font-size:11px;color:#6b7280;margin-bottom:14px">按产品页「出库」登记的记录统计。盘点、编辑页改库存记为「调整」，不算出库；出库单只是单据，也不算。</div>`;
 
   // Summary cards
   h+=`<div class="dash-stats" style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:16px">`;
-  [{l:"今日出库",v:sumQty(todayOut),n:todayOut.length,c:"#34d399"},{l:"本周出库",v:sumQty(weekOut),n:weekOut.length,c:"#60a5fa"},{l:"本月出库",v:sumQty(monthOut),n:monthOut.length,c:"#fbbf24"},{l:"全年出库",v:sumQty(yearOut),n:yearOut.length,c:"#c084fc"}].forEach(x=>{
-    h+=`<div class="card" style="cursor:default"><div style="font-size:11px;color:#6b7280">${x.l}</div><div style="font-size:24px;font-weight:700;color:${x.c}">${x.v}</div><div style="font-size:10px;color:#4b5563">${x.n} 次操作</div></div>`;
+  [{l:"今日出库",v:S.cards.today,c:"#34d399"},{l:"本周出库（周一起）",v:S.cards.week,c:"#60a5fa"},{l:"本月出库",v:S.cards.month,c:"#fbbf24"},{l:"今年出库",v:S.cards.year,c:"#c084fc"}].forEach(x=>{
+    h+=`<div class="card" style="cursor:default"><div style="font-size:11px;color:#6b7280">${x.l}</div><div style="font-size:24px;font-weight:700;color:${x.c}">${fmtQty(x.v.qty)}</div><div style="font-size:10px;color:#4b5563">${x.v.count} 次出库</div></div>`;
   });
   h+=`</div>`;
 
   // Monthly trend (last 6 months bar chart)
-  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#60a5fa;margin-bottom:12px">📈 月度出库趋势</div>`;
-  const monthMap={};
-  for(let i=5;i>=0;i--){
-    const d=new Date(now.getFullYear(),now.getMonth()-i,1);
-    const key=d.toISOString().slice(0,7);
-    const label=(d.getMonth()+1)+"月";
-    monthMap[key]={label,qty:0,count:0};
-  }
-  outLogs.forEach(l=>{const mk=l.dt.slice(0,7);if(monthMap[mk]){monthMap[mk].qty+=l.qt||0;monthMap[mk].count++;}});
-  const months=Object.values(monthMap);
-  const maxQ=Math.max(...months.map(m=>m.qty),1);
-  h+=`<div style="display:flex;align-items:flex-end;gap:8px;height:120px;padding:0 4px">`;
-  months.forEach(m=>{
-    const pct=Math.max(m.qty/maxQ*100,2);
-    h+=`<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px"><div style="font-size:11px;font-weight:600;color:#fff">${m.qty||""}</div><div style="width:100%;height:${pct}%;background:linear-gradient(180deg,#6366f1,#4f46e5);border-radius:4px 4px 0 0;min-height:2px"></div><div style="font-size:10px;color:#6b7280">${m.label}</div></div>`;
+  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#60a5fa;margin-bottom:12px">📈 月度出库趋势（近 6 个月）</div>`;
+  const maxQ=Math.max(...S.months.map(m=>m.qty),1);
+  h+=`<div style="display:flex;align-items:flex-end;gap:8px;padding:0 4px">`;
+  S.months.forEach((m,i)=>{
+    const px=Math.max(Math.round(m.qty/maxQ*90),2); // 柱高直接用像素（原来用百分比，浏览器算不出高度，柱子全是扁的）
+    const cur=i===S.months.length-1;
+    h+=`<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px"><div style="font-size:11px;font-weight:600;color:#fff;min-height:15px">${m.qty?fmtQty(m.qty):""}</div><div style="width:100%;height:${px}px;background:${cur?"linear-gradient(180deg,#fbbf24,#f59e0b)":"linear-gradient(180deg,#6366f1,#4f46e5)"};border-radius:4px 4px 0 0"></div><div style="font-size:10px;color:${cur?"#fbbf24":"#6b7280"}">${m.label}</div><div style="font-size:9px;color:#4b5563">${m.count}次</div></div>`;
   });
   h+=`</div></div>`;
 
+  // Period filter for the two breakdowns below
+  h+=`<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:14px 0 8px"><span style="font-size:11px;color:#6b7280">下面两项的统计范围：</span>`;
+  STAT_PERIODS.forEach(([k,l])=>{const on=k===statPeriod;h+=`<button onclick="setStatPeriod('${k}')" style="border:1px solid ${on?"#6366f1":"#2a2e3e"};background:${on?"#6366f1":"transparent"};color:${on?"#fff":"#9ca3af"};border-radius:999px;padding:3px 11px;font-size:12px;cursor:pointer">${l}</button>`;});
+  h+=`<span style="font-size:11px;color:#9ca3af;margin-left:auto">${pLabel}共 <b style="color:#fff">${fmtQty(S.total.qty)}</b> · ${S.total.count} 次</span></div>`;
+
   // Top products by outbound volume
-  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#fbbf24;margin-bottom:10px">🏆 出库量排行 TOP 10</div>`;
-  const prodMap={};
-  outLogs.forEach(l=>{
-    const key=l.item.id;
-    if(!prodMap[key])prodMap[key]={item:l.item,qty:0,count:0};
-    prodMap[key].qty+=l.qt||0;prodMap[key].count++;
-  });
-  const topProds=Object.values(prodMap).sort((a,b)=>b.qty-a.qty).slice(0,10);
-  const topMax=topProds.length?topProds[0].qty:1;
-  if(!topProds.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">暂无出库记录</div>`;}
-  else{topProds.forEach((p,i)=>{
-    const pct=p.qty/topMax*100;const sr=fs(p.item.c);
-    h+=`<div style="margin-bottom:8px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px"><div style="display:flex;align-items:center;gap:6px"><span style="font-size:11px;color:#4b5563;width:18px">#${i+1}</span><span style="font-size:12px;font-weight:600;color:#fff">${p.item.s}</span><span style="font-size:10px;color:${sr.color}">${p.item.c}</span></div><div style="font-size:12px;font-weight:700;color:#e5e7eb">${fmtQty(p.qty)} <span style="color:#4b5563;font-weight:400">(${p.count}次)</span></div></div>`;
+  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#fbbf24;margin-bottom:10px">🏆 出库量排行 TOP 10 · ${pLabel}</div>`;
+  const topMax=S.top.length?S.top[0].qty:1;
+  if(!S.top.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">${pLabel}暂无出库记录</div>`;}
+  else{S.top.forEach((p,i)=>{
+    const pct=topMax?p.qty/topMax*100:0;
+    h+=`<div style="margin-bottom:8px;cursor:pointer" onclick="selId=${p.item.id};V='detail';render()"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;gap:8px"><div style="display:flex;align-items:center;gap:6px;min-width:0"><span style="font-size:11px;color:#4b5563;width:18px">#${i+1}</span><span style="font-size:12px;font-weight:600;color:#fff;white-space:nowrap">${escHtml(p.item.s)}</span><span style="font-size:11px;color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(p.item.c)}${p.item.f&&p.item.f!=="无"?" "+escHtml(p.item.f):""}</span></div><div style="white-space:nowrap"><span style="font-size:13px;font-weight:700;color:#fbbf24">${fmtQty(p.qty)}</span> <span style="font-size:10px;color:#4b5563">${p.count}次</span></div></div>`;
     h+=`<div style="height:4px;background:#1e2130;border-radius:2px"><div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#f59e0b,#f97316);border-radius:2px"></div></div></div>`;
   });}
   h+=`</div>`;
 
-  // Purpose breakdown
-  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#f472b6;margin-bottom:10px">🏷️ 出库用途分布</div>`;
-  const purpMap={};
-  const purpColors={"淘宝":"#f97316","经销商":"#60a5fa","海外客户":"#34d399","研发&生产":"#c084fc","其他":"#6b7280","未标记":"#374151"};
-  outLogs.forEach(l=>{const p=l.purpose||"未标记";if(!purpMap[p])purpMap[p]={qty:0,count:0};purpMap[p].qty+=l.qt||0;purpMap[p].count++;});
-  const purps=Object.entries(purpMap).sort((a,b)=>b[1].qty-a[1].qty);
-  const purpTotal=purps.reduce((s,p)=>s+p[1].qty,0)||1;
-  if(!purps.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">暂无出库记录</div>`;}
+  // Purpose breakdown (tap a purpose to list its records)
+  h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#f472b6;margin-bottom:10px">🏷️ 出库用途分布 · ${pLabel}</div>`;
+  const purpTotal=S.purps.reduce((s,p)=>s+p.qty,0)||1;
+  if(!S.purps.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">${pLabel}暂无出库记录</div>`;}
   else{
-    // Stacked bar
     h+=`<div style="display:flex;height:24px;border-radius:6px;overflow:hidden;margin-bottom:12px">`;
-    purps.forEach(([p,v])=>{const pct=v.qty/purpTotal*100;h+=`<div style="width:${pct}%;background:${purpColors[p]||"#4b5563"};min-width:${pct>5?"0":"2px"}" title="${p}: ${v.qty}"></div>`;});
+    S.purps.forEach(p=>{const pct=p.qty/purpTotal*100;h+=`<div style="width:${pct}%;background:${PURPOSE_COLORS[p.name]||"#4b5563"};min-width:${pct>5?"0":"2px"}" title="${escHtml(p.name)}: ${fmtQty(p.qty)}"></div>`;});
     h+=`</div>`;
-    // Legend
-    purps.forEach(([p,v])=>{
-      const pct=(v.qty/purpTotal*100).toFixed(1);
-      h+=`<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #151821;font-size:12px"><div style="display:flex;align-items:center;gap:6px"><div style="width:10px;height:10px;border-radius:2px;background:${purpColors[p]||"#4b5563"}"></div><span style="color:#e5e7eb">${p}</span></div><div><span style="color:#fff;font-weight:600">${v.qty}</span> <span style="color:#4b5563">(${pct}% · ${v.count}次)</span></div></div>`;
+    S.purps.forEach(p=>{
+      const pct=(p.qty/purpTotal*100).toFixed(1);const on=statPurpose===p.name;
+      h+=`<div onclick="setStatPurpose('${p.name.replace(/'/g,"\\'")}')" style="display:flex;justify-content:space-between;align-items:center;padding:6px 4px;border-bottom:1px solid #151821;font-size:12px;cursor:pointer;border-radius:4px;background:${on?"#1e2130":"transparent"}"><div style="display:flex;align-items:center;gap:6px"><div style="width:10px;height:10px;border-radius:2px;background:${PURPOSE_COLORS[p.name]||"#4b5563"}"></div><span style="color:#e5e7eb">${escHtml(p.name)}</span><span style="color:#4b5563;font-size:10px">${on?"▾ 收起明细":"▸ 看明细"}</span></div><div><span style="color:#fff;font-weight:600">${fmtQty(p.qty)}</span> <span style="color:#4b5563">${p.count}次 · ${pct}%</span></div></div>`;
+      if(on){
+        const list=S.pLogs.filter(l=>(l.purpose||"未标记")===p.name);
+        h+=`<div style="padding:4px 6px 10px 20px;background:#11131899;border-radius:0 0 6px 6px">`;
+        list.slice(0,80).forEach(l=>{h+=statLogRow(l);});
+        if(list.length>80)h+=`<div style="font-size:11px;color:#4b5563;padding-top:6px">共 ${list.length} 条，这里显示最近 80 条</div>`;
+        h+=`</div>`;
+      }
     });
+    h+=`<div style="font-size:10px;color:#4b5563;margin-top:8px">用途标错了？点开产品 → 出入库记录里点 ✎ 可以改用途或删除记录</div>`;
   }
   h+=`</div>`;
 
   // Shipping notes summary
   if(shipNotes.length){
-    h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#34d399;margin-bottom:10px">📋 出库单统计</div>`;
+    h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#34d399;margin-bottom:10px">📋 出库单统计（全部单据）</div>`;
     h+=`<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">`;
-    const totalSNItems=shipNotes.reduce((s,sn)=>s+sn.lines.reduce((ss,ln)=>ss+(ln.qty||0),0),0);
+    const lineQty=sn=>(sn.lines||[]).reduce((ss,ln)=>ss+(Number(ln.qty)||0),0);
+    const totalSNItems=roundQty(shipNotes.reduce((s,sn)=>s+lineQty(sn),0));
     h+=`<div style="text-align:center;padding:8px;background:#111318;border-radius:6px"><div style="font-size:18px;font-weight:700;color:#60a5fa">${shipNotes.length}</div><div style="font-size:10px;color:#6b7280">出库单数</div></div>`;
-    h+=`<div style="text-align:center;padding:8px;background:#111318;border-radius:6px"><div style="font-size:18px;font-weight:700;color:#34d399">${totalSNItems}</div><div style="font-size:10px;color:#6b7280">发货总量</div></div>`;
+    h+=`<div style="text-align:center;padding:8px;background:#111318;border-radius:6px"><div style="font-size:18px;font-weight:700;color:#34d399">${fmtQty(totalSNItems)}</div><div style="font-size:10px;color:#6b7280">单据上的发货总量</div></div>`;
     h+=`</div>`;
-    // Customer ranking
     const custMap={};
     shipNotes.forEach(sn=>{
-      const key=sn.to_name;
+      const key=String(sn.to_name||"").trim()||"（未填）";
       if(!custMap[key])custMap[key]={name:key,count:0,items:0};
-      custMap[key].count++;
-      custMap[key].items+=sn.lines.reduce((s,ln)=>s+(ln.qty||0),0);
+      custMap[key].count++;custMap[key].items+=lineQty(sn);
     });
     const topCust=Object.values(custMap).sort((a,b)=>b.items-a.items).slice(0,5);
     h+=`<div style="font-size:12px;font-weight:600;color:#9ca3af;margin-bottom:6px">客户发货排行</div>`;
     topCust.forEach((c,i)=>{
-      h+=`<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #151821;font-size:12px"><div style="color:#e5e7eb">${i+1}. ${c.name}</div><div><span style="color:#60a5fa">${c.items}件</span> <span style="color:#4b5563">${c.count}单</span></div></div>`;
+      h+=`<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #151821;font-size:12px"><div style="color:#e5e7eb">${i+1}. ${escHtml(c.name)}</div><div><span style="color:#60a5fa">${fmtQty(roundQty(c.items))}件</span> <span style="color:#4b5563">${c.count}单</span></div></div>`;
     });
     h+=`</div>`;
   }
 
   // Recent outbound log
   h+=`<div class="card" style="cursor:default"><div style="font-size:13px;font-weight:600;color:#9ca3af;margin-bottom:10px">📝 最近出库记录</div>`;
-  const recent=outLogs.sort((a,b)=>b.dt.localeCompare(a.dt)).slice(0,15);
-  if(!recent.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">暂无出库记录</div>`;}
-  else{recent.forEach(l=>{
-    const ptag=l.purpose?`<span style="font-size:10px;padding:1px 5px;border-radius:3px;background:${purpColors[l.purpose]||"#374151"}20;color:${purpColors[l.purpose]||"#6b7280"}">${l.purpose}</span>`:"";
-    h+=`<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #151821;font-size:12px"><div style="color:#e5e7eb">${l.item.s} <span style="color:#6b7280">${l.item.c}</span> ${ptag}</div><div><span style="color:#f87171;font-weight:600">-${fmtQty(l.qt)}</span> <span style="color:#4b5563">${l.dt}</span></div></div>`;
-  });}
+  if(!S.recent.length){h+=`<div style="color:#4b5563;font-size:12px;text-align:center;padding:16px">暂无出库记录</div>`;}
+  else{S.recent.forEach(l=>{h+=statLogRow(l);});}
   h+=`</div></div>`;
   return h;
 }
